@@ -2,6 +2,15 @@
 .env
 .env.*
 !.env.example
+.vercel/
+**/.vercel/
+
+# Web builds
+apps/*/.next/
+apps/*/out/
+apps/*/dist/
+web/dist/
+tsconfig.tsbuildinfo
 
 # Raw & cached datasets, models, DB storage
 data/**
