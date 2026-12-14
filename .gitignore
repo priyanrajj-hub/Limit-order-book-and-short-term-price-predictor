@@ -1,0 +1,37 @@
+# Secrets & local overrides
+.env
+.env.*
+!.env.example
+
+# Raw & cached datasets, models, DB storage
+data/**
+!data/.gitkeep
+!data/fixtures/
+!data/fixtures/**
+models/*.onnx
+models/*.json
+*.zip
+*.zip.CHECKSUM
+*.csv
+*.parquet
+*.tar
+*.tar.gz
+
+# Build & tool caches
+target/
+**/target/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+web/dist/
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

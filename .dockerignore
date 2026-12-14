@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+data
+models
+target
+**/target
+node_modules
+web/dist
+.venv
+__pycache__
+logs
+*.log
+*.zip
+*.csv

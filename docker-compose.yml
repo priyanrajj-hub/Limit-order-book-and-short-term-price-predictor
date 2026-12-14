@@ -1,0 +1,42 @@
+services:
+  db:
+    image: timescale/timescaledb:2.32.3-pg17
+    container_name: loblab-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-loblab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-loblab}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-loblab} -d ${POSTGRES_DB:-loblab}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+
+  recorder:
+    build:
+      context: .
+      dockerfile: crates/lob-ingest/Dockerfile
+    container_name: loblab-recorder
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-loblab}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-loblab}
+      LOB_SYMBOLS: ${LOB_SYMBOLS:-BTCUSDT,ETHUSDT}
+      BINANCE_REST_BASE: ${BINANCE_REST_BASE:-https://data-api.binance.vision}
+      BINANCE_WS_BASE: ${BINANCE_WS_BASE:-wss://data-stream.binance.vision}
+      DEPTH_SNAPSHOT_LIMIT: ${DEPTH_SNAPSHOT_LIMIT:-5000}
+      DEPTH_STREAM_INTERVAL: ${DEPTH_STREAM_INTERVAL:-100ms}
+      PERIODIC_SNAPSHOT_INTERVAL_SECS: ${PERIODIC_SNAPSHOT_INTERVAL_SECS:-900}
+      WS_ROTATE_HOURS: ${WS_ROTATE_HOURS:-23}
+      RUST_LOG: ${RUST_LOG:-info,lob_ingest=info,lob_db=info,sqlx=warn}
+    command: ["record"]

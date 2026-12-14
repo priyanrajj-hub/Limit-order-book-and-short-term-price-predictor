@@ -1,0 +1,42 @@
+name: LOBLab CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-db:
+    runs-on: ubuntu-24.04
+    services:
+      timescaledb:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_USER: loblab
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: loblab
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U loblab -d loblab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgres://loblab:ci_test_password@localhost:5433/loblab
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> target
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --manifest-path crates/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - name: Run unit & integration tests
+        run: cargo test --manifest-path crates/Cargo.toml --locked --workspace -- --nocapture
