@@ -304,6 +304,91 @@ pub async fn latest_depth_update_id(
     .await
 }
 
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct IngestFileRecord {
+    pub file_id: i64,
+    pub symbol_id: i16,
+    pub dataset_type: String,
+    pub file_name: String,
+    pub sha256_expected: String,
+    pub sha256_actual: String,
+    pub checksum_verified: bool,
+    pub byte_size: i64,
+    pub csv_row_count: i64,
+    pub inserted_row_count: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestFileUpsert {
+    pub symbol_id: i16,
+    pub dataset_type: String,
+    pub file_name: String,
+    pub source_url: String,
+    pub sha256_expected: String,
+    pub sha256_actual: String,
+    pub checksum_verified: bool,
+    pub byte_size: i64,
+    pub csv_row_count: i64,
+    pub inserted_row_count: i64,
+    pub status: String,
+}
+
+pub async fn get_loaded_ingest_file(
+    pool: &PgPool,
+    file_name: &str,
+) -> Result<Option<IngestFileRecord>, sqlx::Error> {
+    sqlx::query_as::<_, IngestFileRecord>(
+        r#"
+        SELECT file_id, symbol_id, dataset_type, file_name,
+               sha256_expected::TEXT AS sha256_expected,
+               sha256_actual::TEXT AS sha256_actual,
+               checksum_verified, byte_size, csv_row_count, inserted_row_count, status
+        FROM ingest_files
+        WHERE file_name = $1
+        "#,
+    )
+    .bind(file_name)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn upsert_ingest_file(pool: &PgPool, rec: &IngestFileUpsert) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO ingest_files (
+            symbol_id, dataset_type, file_name, source_url,
+            sha256_expected, sha256_actual, checksum_verified,
+            byte_size, csv_row_count, inserted_row_count, status, loaded_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+        ON CONFLICT (file_name) DO UPDATE SET
+            sha256_expected = EXCLUDED.sha256_expected,
+            sha256_actual = EXCLUDED.sha256_actual,
+            checksum_verified = EXCLUDED.checksum_verified,
+            byte_size = EXCLUDED.byte_size,
+            csv_row_count = EXCLUDED.csv_row_count,
+            inserted_row_count = EXCLUDED.inserted_row_count,
+            status = EXCLUDED.status,
+            loaded_at = NOW()
+        RETURNING file_id
+        "#,
+    )
+    .bind(rec.symbol_id)
+    .bind(&rec.dataset_type)
+    .bind(&rec.file_name)
+    .bind(&rec.source_url)
+    .bind(&rec.sha256_expected)
+    .bind(&rec.sha256_actual)
+    .bind(rec.checksum_verified)
+    .bind(rec.byte_size)
+    .bind(rec.csv_row_count)
+    .bind(rec.inserted_row_count)
+    .bind(&rec.status)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn query_health_summary(pool: &PgPool) -> Result<HealthSummary, sqlx::Error> {
     let symbols = sqlx::query_as::<_, SymbolStatus>(
         r#"

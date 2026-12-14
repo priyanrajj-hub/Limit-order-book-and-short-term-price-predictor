@@ -14,7 +14,7 @@ RUN mkdir -p crates/lob-db/src crates/lob-ingest/src && \
     echo "pub fn dummy() {}" > crates/lob-db/src/lib.rs && \
     echo "pub fn dummy() {}" > crates/lob-ingest/src/lib.rs && \
     echo "fn main() {}" > crates/lob-ingest/src/main.rs && \
-    cargo build --manifest-path crates/Cargo.toml --locked --release -j 6 --bin lob-ingest && \
+    cargo build --manifest-path crates/Cargo.toml --locked --release -j 4 --bin lob-ingest && \
     rm -rf crates/lob-db/src crates/lob-ingest/src
 
 COPY db/migrations db/migrations
@@ -22,7 +22,7 @@ COPY crates/lob-db crates/lob-db
 COPY crates/lob-ingest crates/lob-ingest
 
 RUN touch crates/lob-db/src/lib.rs crates/lob-ingest/src/lib.rs crates/lob-ingest/src/main.rs && \
-    cargo build --manifest-path crates/Cargo.toml --locked --release -j 6 --bin lob-ingest && \
+    cargo build --manifest-path crates/Cargo.toml --locked --release -j 4 --bin lob-ingest && \
     strip crates/target/release/lob-ingest
 
 FROM debian:bookworm-slim AS runtime

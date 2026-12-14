@@ -1,4 +1,5 @@
 use std::env;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -6,6 +7,11 @@ pub struct IngestConfig {
     pub symbols: Vec<String>,
     pub rest_base: String,
     pub ws_base: String,
+    pub vision_base: String,
+    pub data_dir: PathBuf,
+    pub historical_months: Vec<String>,
+    pub data_budget_warn_bytes: u64,
+    pub data_budget_hard_bytes: u64,
     pub depth_snapshot_limit: u32,
     pub depth_stream_interval: String,
     pub periodic_snapshot_interval_secs: u64,
@@ -36,6 +42,28 @@ impl IngestConfig {
             .unwrap_or_else(|_| "wss://data-stream.binance.vision".into())
             .trim_end_matches('/')
             .to_string();
+        let vision_base = env::var("BINANCE_VISION_BASE")
+            .unwrap_or_else(|_| "https://data.binance.vision".into())
+            .trim_end_matches('/')
+            .to_string();
+        let data_dir = PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".into()));
+
+        let months_raw = env::var("HISTORICAL_MONTHS").unwrap_or_else(|_| "2026-11".into());
+        let historical_months: Vec<String> = months_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let warn_gb = env::var("DATA_BUDGET_WARN_GB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20);
+        let hard_gb = env::var("DATA_BUDGET_HARD_GB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(25);
+        let gib = 1024_u64 * 1024 * 1024;
 
         let depth_snapshot_limit = env::var("DEPTH_SNAPSHOT_LIMIT")
             .ok()
@@ -57,6 +85,11 @@ impl IngestConfig {
             symbols,
             rest_base,
             ws_base,
+            vision_base,
+            data_dir,
+            historical_months,
+            data_budget_warn_bytes: warn_gb * gib,
+            data_budget_hard_bytes: hard_gb * gib,
             depth_snapshot_limit,
             depth_stream_interval,
             periodic_snapshot_interval_secs,

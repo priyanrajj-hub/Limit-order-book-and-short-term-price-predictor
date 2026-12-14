@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -27,6 +27,8 @@ struct SymbolContext {
     pending_gap_id: Option<i64>,
     prior_recorded_update_id: Option<i64>,
     last_periodic_snapshot: Instant,
+    next_snapshot_allowed_at: Instant,
+    consecutive_snap_failures: u32,
 }
 
 enum SnapshotReply {
@@ -37,8 +39,105 @@ enum SnapshotReply {
     },
     Error {
         symbol: String,
+        kind: &'static str,
         error: String,
+        status_code: Option<u16>,
+        retry_after_secs: Option<u64>,
     },
+}
+
+enum DepthWriteItem {
+    DepthBatch(Vec<DepthUpdateRow>),
+    Snapshot {
+        symbol_id: i16,
+        ts: chrono::DateTime<Utc>,
+        last_update_id: i64,
+        kind: String,
+        bid_prices: Vec<i64>,
+        bid_qtys: Vec<i64>,
+        ask_prices: Vec<i64>,
+        ask_qtys: Vec<i64>,
+    },
+}
+
+/// Computes snapshot retry cooldown and whether it applies globally across all symbols.
+pub(crate) fn compute_snapshot_cooldown(
+    status_code: Option<u16>,
+    retry_after_secs: Option<u64>,
+    consecutive_failures: u32,
+) -> (Duration, bool) {
+    match status_code {
+        Some(418) => {
+            let secs = retry_after_secs.unwrap_or(300).saturating_add(5).max(120);
+            (Duration::from_secs(secs), true)
+        }
+        Some(429) => {
+            let secs = retry_after_secs.unwrap_or(60).saturating_add(2).max(30);
+            (Duration::from_secs(secs), true)
+        }
+        _ => {
+            let exp = consecutive_failures.saturating_sub(1).min(5);
+            let secs = (2u64 << exp).min(60);
+            (Duration::from_secs(secs), false)
+        }
+    }
+}
+
+fn spawn_retry_writer<T, F, Fut>(
+    mut rx: mpsc::Receiver<T>,
+    gap_alert_tx: Option<mpsc::Sender<String>>,
+    label: &'static str,
+    mut write_fn: F,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: FnMut(&T) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>> + Send,
+{
+    tokio::spawn(async move {
+        let mut retry_queue: VecDeque<T> = VecDeque::new();
+        let mut backoff = Duration::from_secs(1);
+
+        loop {
+            let item = if let Some(front) = retry_queue.pop_front() {
+                front
+            } else {
+                match rx.recv().await {
+                    Some(v) => v,
+                    None => break,
+                }
+            };
+
+            match write_fn(&item).await {
+                Ok(()) => {
+                    backoff = Duration::from_secs(1);
+                }
+                Err(err) => {
+                    error!(
+                        writer = label,
+                        error = %err,
+                        queue_len = retry_queue.len(),
+                        "async DB write failed; buffering for retry"
+                    );
+                    if retry_queue.len() >= 500 {
+                        warn!(
+                            writer = label,
+                            "DB retry queue full (500 batches); dropping buffered writes"
+                        );
+                        retry_queue.clear();
+                        while rx.try_recv().is_ok() {}
+                        if let Some(alert_tx) = &gap_alert_tx {
+                            let _ = alert_tx.try_send(err.to_string());
+                        }
+                    } else {
+                        retry_queue.push_front(item);
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+            }
+        }
+    })
 }
 
 pub async fn run_live_recorder(
@@ -59,6 +158,7 @@ pub async fn run_live_recorder(
         if let Some(prev_id) = prior_recorded_update_id {
             info!(symbol = %sym, prev_id, "found prior recorded depth_updates state; startup gap will be audited on first sync");
         }
+        let now = Instant::now();
         contexts.insert(
             sym.clone(),
             SymbolContext {
@@ -66,7 +166,9 @@ pub async fn run_live_recorder(
                 sync: SymbolSyncEngine::new(sym),
                 pending_gap_id: None,
                 prior_recorded_update_id,
-                last_periodic_snapshot: Instant::now(),
+                last_periodic_snapshot: now,
+                next_snapshot_allowed_at: now,
+                consecutive_snap_failures: 0,
             },
         );
     }
@@ -193,9 +295,77 @@ async fn run_ws_session(
 ) -> SessionOutcome {
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let (snap_tx, mut snap_rx) = mpsc::channel::<SnapshotReply>(32);
+    let (depth_tx, depth_rx) = mpsc::channel::<DepthWriteItem>(512);
+    let (trade_tx, trade_rx) = mpsc::channel::<Vec<AggTradeRow>>(512);
+    let (db_alert_tx, mut db_alert_rx) = mpsc::channel::<String>(8);
+
+    let depth_pool = pool.clone();
+    let depth_writer_handle =
+        spawn_retry_writer(depth_rx, Some(db_alert_tx.clone()), "depth", move |item| {
+            let p = depth_pool.clone();
+            let owned = match item {
+                DepthWriteItem::DepthBatch(rows) => DepthWriteItem::DepthBatch(rows.clone()),
+                DepthWriteItem::Snapshot {
+                    symbol_id,
+                    ts,
+                    last_update_id,
+                    kind,
+                    bid_prices,
+                    bid_qtys,
+                    ask_prices,
+                    ask_qtys,
+                } => DepthWriteItem::Snapshot {
+                    symbol_id: *symbol_id,
+                    ts: *ts,
+                    last_update_id: *last_update_id,
+                    kind: kind.clone(),
+                    bid_prices: bid_prices.clone(),
+                    bid_qtys: bid_qtys.clone(),
+                    ask_prices: ask_prices.clone(),
+                    ask_qtys: ask_qtys.clone(),
+                },
+            };
+            async move {
+                match owned {
+                    DepthWriteItem::DepthBatch(rows) => {
+                        insert_depth_updates_batch(&p, &rows).await.map(|_| ())
+                    }
+                    DepthWriteItem::Snapshot {
+                        symbol_id,
+                        ts,
+                        last_update_id,
+                        kind,
+                        bid_prices,
+                        bid_qtys,
+                        ask_prices,
+                        ask_qtys,
+                    } => insert_book_snapshot(
+                        &p,
+                        symbol_id,
+                        ts,
+                        last_update_id,
+                        &kind,
+                        &bid_prices,
+                        &bid_qtys,
+                        &ask_prices,
+                        &ask_qtys,
+                    )
+                    .await
+                    .map(|_| ()),
+                }
+            }
+        });
+
+    let trade_pool = pool.clone();
+    let trade_writer_handle = spawn_retry_writer(trade_rx, None, "agg_trades", move |rows| {
+        let p = trade_pool.clone();
+        let rows = rows.clone();
+        async move { insert_agg_trades_batch(&p, &rows).await.map(|_| ()) }
+    });
 
     let mut depth_batch: Vec<DepthUpdateRow> = Vec::with_capacity(cfg.batch_max_events);
     let mut trade_batch: Vec<AggTradeRow> = Vec::with_capacity(cfg.batch_max_events);
+    let mut global_rest_cooldown_until = Instant::now();
 
     let mut flush_tick = tokio::time::interval(Duration::from_millis(cfg.batch_flush_ms));
     let mut periodic_snap_tick = tokio::time::interval(Duration::from_secs(
@@ -212,55 +382,124 @@ async fn run_ws_session(
         if let Some(limit) = max_duration
             && recorder_started_at.elapsed() >= limit
         {
-            flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+            flush_batches(
+                &depth_tx,
+                &trade_tx,
+                &db_alert_tx,
+                &mut depth_batch,
+                &mut trade_batch,
+            );
+            drop(depth_tx);
+            drop(trade_tx);
+            let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
             return SessionOutcome::DurationElapsed;
         }
         if session_start.elapsed() >= rotate_after {
-            flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+            flush_batches(
+                &depth_tx,
+                &trade_tx,
+                &db_alert_tx,
+                &mut depth_batch,
+                &mut trade_batch,
+            );
+            drop(depth_tx);
+            drop(trade_tx);
+            let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
             let _ = ws_sink.close().await;
             return SessionOutcome::Rotate24h;
         }
 
         tokio::select! {
             _ = shutdown_signal() => {
-                flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                drop(depth_tx);
+                drop(trade_tx);
+                let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                 let _ = ws_sink.close().await;
                 return SessionOutcome::ShutdownSignal;
             }
+            Some(db_err) = db_alert_rx.recv() => {
+                while db_alert_rx.try_recv().is_ok() {}
+                warn!(error = %db_err, "depth DB writer overflowed; cooling down 5s before resync");
+                record_all_symbol_gaps(pool, contexts, "db_flush_error", Some(db_err)).await;
+                let cooldown = Instant::now() + Duration::from_secs(5);
+                for ctx in contexts.values_mut() {
+                    ctx.sync.reset_on_disconnect();
+                    ctx.next_snapshot_allowed_at = ctx.next_snapshot_allowed_at.max(cooldown);
+                }
+            }
             _ = flush_tick.tick() => {
-                flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
                 if last_frame_at.elapsed() > idle_timeout {
+                    drop(depth_tx);
+                    drop(trade_tx);
+                    let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                     return SessionOutcome::Disconnected("No WS frame received within 60s ping window".into());
                 }
             }
             _ = periodic_snap_tick.tick() => {
+                let now = Instant::now();
+                if now < global_rest_cooldown_until {
+                    continue;
+                }
+                let min_gap = Duration::from_secs(cfg.periodic_snapshot_interval_secs.saturating_sub(5));
                 for (sym, ctx) in contexts.iter_mut() {
-                    if ctx.sync.is_synced() && ctx.last_periodic_snapshot.elapsed() >= Duration::from_secs(cfg.periodic_snapshot_interval_secs) {
-                        ctx.last_periodic_snapshot = Instant::now();
+                    if ctx.sync.is_synced() && ctx.last_periodic_snapshot.elapsed() >= min_gap {
+                        ctx.last_periodic_snapshot = now;
                         spawn_snapshot_fetch(http.clone(), cfg.depth_snapshot_url(sym), sym.clone(), "periodic_verify", snap_tx.clone());
                     }
                 }
             }
             Some(reply) = snap_rx.recv() => {
                 match reply {
-                    SnapshotReply::Error { symbol, error } => {
-                        warn!(symbol = %symbol, error = %error, "REST depth snapshot fetch failed");
+                    SnapshotReply::Error { symbol, kind, error, status_code, retry_after_secs } => {
+                        let now = Instant::now();
                         if let Some(ctx) = contexts.get_mut(&symbol) {
-                            ctx.sync.reset_on_disconnect();
+                            ctx.consecutive_snap_failures = ctx.consecutive_snap_failures.saturating_add(1);
+                            let (cooldown, is_global) = compute_snapshot_cooldown(
+                                status_code,
+                                retry_after_secs,
+                                ctx.consecutive_snap_failures,
+                            );
+                            let until = now + cooldown;
+                            ctx.next_snapshot_allowed_at = ctx.next_snapshot_allowed_at.max(until);
+                            if is_global {
+                                global_rest_cooldown_until = global_rest_cooldown_until.max(until);
+                            }
+                            warn!(
+                                symbol = %symbol,
+                                kind,
+                                status_code = ?status_code,
+                                cooldown_secs = cooldown.as_secs(),
+                                error = %error,
+                                "REST depth snapshot fetch failed; applying cooldown"
+                            );
+                            if kind != "periodic_verify" {
+                                ctx.sync.reset_on_disconnect();
+                            }
                         }
                     }
                     SnapshotReply::Success { symbol, kind, snapshot } => {
-                        if kind == "periodic_verify" {
-                            if let Some(ctx) = contexts.get(&symbol) {
-                                persist_snapshot_row(pool, ctx.meta.symbol_id, kind, &snapshot).await;
-                            }
-                            continue;
-                        }
                         if let Some(ctx) = contexts.get_mut(&symbol) {
+                            ctx.consecutive_snap_failures = 0;
+                            ctx.next_snapshot_allowed_at = Instant::now();
+                            if kind == "periodic_verify" {
+                                enqueue_snapshot(&depth_tx, ctx.meta.symbol_id, kind, &snapshot);
+                                continue;
+                            }
                             let actions = ctx.sync.on_snapshot(snapshot);
                             handle_sync_actions(
-                                pool, http, cfg, &snap_tx, ctx, actions, &mut depth_batch,
-                            ).await;
+                                pool,
+                                &depth_tx,
+                                http,
+                                cfg,
+                                &snap_tx,
+                                ctx,
+                                actions,
+                                &mut depth_batch,
+                                global_rest_cooldown_until,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -270,7 +509,10 @@ async fn run_ws_session(
                     Some(Ok(Message::Ping(payload))) => {
                         last_frame_at = Instant::now();
                         if let Err(err) = ws_sink.send(Message::Pong(payload)).await {
-                            flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                            flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                            drop(depth_tx);
+                            drop(trade_tx);
+                            let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                             return SessionOutcome::Disconnected(format!("failed sending pong: {err}"));
                         }
                     }
@@ -282,15 +524,33 @@ async fn run_ws_session(
                         let received_at = Utc::now();
                         match decode_combined_message(&text, received_at) {
                             Ok(Some(StreamMessage::ServerShutdown(ev))) => {
-                                flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                                flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                                drop(depth_tx);
+                                drop(trade_tx);
+                                let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                                 return SessionOutcome::ServerShutdown(ev.shutdown_time);
                             }
                             Ok(Some(StreamMessage::DepthUpdate(ev))) => {
                                 if let Some(ctx) = contexts.get_mut(&ev.symbol) {
+                                    let now = Instant::now();
+                                    let allowed_at = global_rest_cooldown_until.max(ctx.next_snapshot_allowed_at);
+                                    if !ctx.sync.is_synced() && now < allowed_at {
+                                        // Wait out REST rate-limit/retry cooldown without growing an unbounded buffer.
+                                        continue;
+                                    }
                                     let actions = ctx.sync.on_depth_event(ev);
                                     handle_sync_actions(
-                                        pool, http, cfg, &snap_tx, ctx, actions, &mut depth_batch,
-                                    ).await;
+                                        pool,
+                                        &depth_tx,
+                                        http,
+                                        cfg,
+                                        &snap_tx,
+                                        ctx,
+                                        actions,
+                                        &mut depth_batch,
+                                        global_rest_cooldown_until,
+                                    )
+                                    .await;
                                 }
                             }
                             Ok(Some(StreamMessage::AggTrade(tr))) => {
@@ -305,22 +565,31 @@ async fn run_ws_session(
                         }
 
                         if depth_batch.len() >= cfg.batch_max_events || trade_batch.len() >= cfg.batch_max_events {
-                            flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                            flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
                         }
                     }
                     Some(Ok(Message::Close(cf))) => {
-                        flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                        flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                        drop(depth_tx);
+                        drop(trade_tx);
+                        let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                         return SessionOutcome::Disconnected(format!("server closed WS: {cf:?}"));
                     }
                     Some(Ok(_)) => {
                         last_frame_at = Instant::now();
                     }
                     Some(Err(err)) => {
-                        flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                        flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                        drop(depth_tx);
+                        drop(trade_tx);
+                        let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                         return SessionOutcome::Disconnected(format!("WS stream error: {err}"));
                     }
                     None => {
-                        flush_batches(pool, &mut depth_batch, &mut trade_batch).await;
+                        flush_batches(&depth_tx, &trade_tx, &db_alert_tx, &mut depth_batch, &mut trade_batch);
+                        drop(depth_tx);
+                        drop(trade_tx);
+                        let _ = tokio::join!(depth_writer_handle, trade_writer_handle);
                         return SessionOutcome::Disconnected("WS stream ended unexpectedly".into());
                     }
                 }
@@ -329,19 +598,23 @@ async fn run_ws_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sync_actions(
     pool: &PgPool,
+    depth_tx: &mpsc::Sender<DepthWriteItem>,
     http: &reqwest::Client,
     cfg: &IngestConfig,
     snap_tx: &mpsc::Sender<SnapshotReply>,
     ctx: &mut SymbolContext,
     actions: Vec<SyncAction>,
     depth_batch: &mut Vec<DepthUpdateRow>,
+    global_rest_cooldown_until: Instant,
 ) {
     for action in actions {
         match action {
             SyncAction::NeedSnapshot => {
-                if !ctx.sync.snapshot_in_flight() {
+                let allowed_at = global_rest_cooldown_until.max(ctx.next_snapshot_allowed_at);
+                if !ctx.sync.snapshot_in_flight() && Instant::now() >= allowed_at {
                     ctx.sync.mark_snapshot_requested();
                     spawn_snapshot_fetch(
                         http.clone(),
@@ -356,6 +629,11 @@ async fn handle_sync_actions(
                 snapshot_last_update_id,
                 first_buffered_u,
             } => {
+                let allowed_at = global_rest_cooldown_until.max(ctx.next_snapshot_allowed_at);
+                if Instant::now() < allowed_at {
+                    ctx.sync.reset_on_disconnect();
+                    continue;
+                }
                 warn!(
                     symbol = %ctx.meta.symbol,
                     snapshot_last_update_id,
@@ -387,7 +665,7 @@ async fn handle_sync_actions(
                 } else {
                     "sync_init"
                 };
-                persist_snapshot_row(pool, ctx.meta.symbol_id, snap_kind, &snapshot).await;
+                enqueue_snapshot(depth_tx, ctx.meta.symbol_id, snap_kind, &snapshot);
                 for ev in updates {
                     depth_batch.push(to_depth_row(ctx.meta.symbol_id, ev));
                 }
@@ -448,6 +726,13 @@ async fn handle_sync_actions(
     }
 }
 
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 fn spawn_snapshot_fetch(
     http: reqwest::Client,
     url: String,
@@ -457,15 +742,45 @@ fn spawn_snapshot_fetch(
 ) {
     tokio::spawn(async move {
         let fetched_at = Utc::now();
-        let res = async {
-            let resp = http.get(&url).send().await?.error_for_status()?;
+        let resp = match http.get(&url).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = tx
+                    .send(SnapshotReply::Error {
+                        symbol,
+                        kind,
+                        error: err.to_string(),
+                        status_code: err.status().map(|s| s.as_u16()),
+                        retry_after_secs: None,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
+            let _ = tx
+                .send(SnapshotReply::Error {
+                    symbol,
+                    kind,
+                    error: format!("HTTP {status} for {url}"),
+                    status_code: Some(status.as_u16()),
+                    retry_after_secs,
+                })
+                .await;
+            return;
+        }
+
+        let parsed = async {
             let raw: RestDepthSnapshot = resp.json().await?;
             raw.into_parsed(symbol.clone(), fetched_at)
                 .map_err(anyhow::Error::from)
         }
         .await;
 
-        let msg = match res {
+        let msg = match parsed {
             Ok(snapshot) => SnapshotReply::Success {
                 symbol,
                 kind,
@@ -473,52 +788,56 @@ fn spawn_snapshot_fetch(
             },
             Err(err) => SnapshotReply::Error {
                 symbol,
+                kind,
                 error: err.to_string(),
+                status_code: None,
+                retry_after_secs: None,
             },
         };
         let _ = tx.send(msg).await;
     });
 }
 
-async fn persist_snapshot_row(
-    pool: &PgPool,
+fn enqueue_snapshot(
+    depth_tx: &mpsc::Sender<DepthWriteItem>,
     symbol_id: i16,
     kind: &str,
     snap: &ParsedDepthSnapshot,
 ) {
-    if let Err(err) = insert_book_snapshot(
-        pool,
+    let item = DepthWriteItem::Snapshot {
         symbol_id,
-        snap.ts,
-        snap.last_update_id as i64,
-        kind,
-        &snap.bid_prices,
-        &snap.bid_qtys,
-        &snap.ask_prices,
-        &snap.ask_qtys,
-    )
-    .await
-    {
-        error!(error = %err, symbol_id, "failed persisting book_snapshots row");
+        ts: snap.ts,
+        last_update_id: snap.last_update_id as i64,
+        kind: kind.to_string(),
+        bid_prices: snap.bid_prices.clone(),
+        bid_qtys: snap.bid_qtys.clone(),
+        ask_prices: snap.ask_prices.clone(),
+        ask_qtys: snap.ask_qtys.clone(),
+    };
+    if let Err(err) = depth_tx.try_send(item) {
+        error!(error = %err, symbol_id, "failed enqueueing book_snapshots write");
     }
 }
 
-async fn flush_batches(
-    pool: &PgPool,
+fn flush_batches(
+    depth_tx: &mpsc::Sender<DepthWriteItem>,
+    trade_tx: &mpsc::Sender<Vec<AggTradeRow>>,
+    db_alert_tx: &mpsc::Sender<String>,
     depth_batch: &mut Vec<DepthUpdateRow>,
     trade_batch: &mut Vec<AggTradeRow>,
 ) {
     if !depth_batch.is_empty() {
-        if let Err(err) = insert_depth_updates_batch(pool, depth_batch).await {
-            error!(error = %err, count = depth_batch.len(), "failed flushing depth_updates batch");
+        let rows = std::mem::take(depth_batch);
+        if let Err(err) = depth_tx.try_send(DepthWriteItem::DepthBatch(rows)) {
+            error!(error = %err, "failed enqueueing depth_updates batch");
+            let _ = db_alert_tx.try_send(format!("depth channel overflow: {err}"));
         }
-        depth_batch.clear();
     }
     if !trade_batch.is_empty() {
-        if let Err(err) = insert_agg_trades_batch(pool, trade_batch).await {
-            error!(error = %err, count = trade_batch.len(), "failed flushing agg_trades batch");
+        let rows = std::mem::take(trade_batch);
+        if let Err(err) = trade_tx.try_send(rows) {
+            error!(error = %err, "failed enqueueing agg_trades batch");
         }
-        trade_batch.clear();
     }
 }
 
@@ -597,5 +916,43 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_snapshot_cooldown;
+    use std::time::Duration;
+
+    #[test]
+    fn snapshot_cooldown_honors_rate_limits_and_exponential_backoff() {
+        assert_eq!(
+            compute_snapshot_cooldown(Some(429), Some(45), 1),
+            (Duration::from_secs(47), true)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(Some(429), None, 1),
+            (Duration::from_secs(62), true)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(Some(418), Some(600), 1),
+            (Duration::from_secs(605), true)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(Some(418), None, 1),
+            (Duration::from_secs(305), true)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(None, None, 1),
+            (Duration::from_secs(2), false)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(None, None, 4),
+            (Duration::from_secs(16), false)
+        );
+        assert_eq!(
+            compute_snapshot_cooldown(None, None, 99),
+            (Duration::from_secs(60), false)
+        );
     }
 }
