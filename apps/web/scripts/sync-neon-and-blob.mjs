@@ -424,9 +424,15 @@ async function syncAll(sql, assets) {
       'btc_depth_rows', (SELECT COUNT(*) FROM depth_updates WHERE symbol_id = 1),
       'eth_depth_rows', (SELECT COUNT(*) FROM depth_updates WHERE symbol_id = 2),
       'btc_trade_rows', (SELECT csv_row_count FROM ingest_files WHERE symbol_id = 1 AND dataset_type = 'aggTrades') + (SELECT COUNT(*) FROM agg_trades WHERE symbol_id = 1 AND ts >= '2026-12-01'),
-      'eth_trade_rows', (SELECT csv_row_count FROM ingest_files WHERE symbol_id = 2 AND dataset_type = 'aggTrades') + (SELECT COUNT(*) FROM agg_trades WHERE symbol_id = 2 AND ts >= '2026-12-01')
+      'eth_trade_rows', (SELECT csv_row_count FROM ingest_files WHERE symbol_id = 2 AND dataset_type = 'aggTrades') + (SELECT COUNT(*) FROM agg_trades WHERE symbol_id = 2 AND ts >= '2026-12-01'),
+      'verify_snapshots_checked', (SELECT COUNT(*) FROM book_snapshots WHERE snapshot_kind = 'periodic_verify')
     )`
   );
+  const mismatchArg = process.argv.find((a) => a.startsWith('--overlap-mismatches='));
+  const overlapMismatches = mismatchArg ? Number(mismatchArg.split('=')[1]) : 0;
+  if (!Number.isInteger(overlapMismatches) || overlapMismatches < 0) {
+    throw new Error(`Invalid --overlap-mismatches value: ${mismatchArg}`);
+  }
   await sql.query(
     `INSERT INTO ingestion_health_snapshots (
       snapshot_id, captured_at, db_size_pretty, db_bytes,
@@ -435,15 +441,21 @@ async function syncAll(sql, assets) {
       btc_depth_rows, eth_depth_rows, btc_trade_rows, eth_trade_rows,
       verify_snapshots_checked, verify_overlap_mismatches,
       host_cpu_name, host_gpu_name
-    ) VALUES (1, NOW(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 28, 0, 'Intel(R) Core(TM) i7-14650HX (16C/24T)', 'NVIDIA GeForce RTX 5060 Laptop GPU (8151 MiB)')
+    ) VALUES (1, NOW(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Intel(R) Core(TM) i7-14650HX (16C/24T)', 'NVIDIA GeForce RTX 5060 Laptop GPU (8151 MiB)')
     ON CONFLICT (snapshot_id) DO UPDATE SET
       captured_at = NOW(),
       db_size_pretty = EXCLUDED.db_size_pretty,
       db_bytes = EXCLUDED.db_bytes,
+      agg_trades_before_bytes = EXCLUDED.agg_trades_before_bytes,
+      agg_trades_compressed_bytes = EXCLUDED.agg_trades_compressed_bytes,
+      klines_1m_before_bytes = EXCLUDED.klines_1m_before_bytes,
+      klines_1m_compressed_bytes = EXCLUDED.klines_1m_compressed_bytes,
       btc_depth_rows = EXCLUDED.btc_depth_rows,
       eth_depth_rows = EXCLUDED.eth_depth_rows,
       btc_trade_rows = EXCLUDED.btc_trade_rows,
-      eth_trade_rows = EXCLUDED.eth_trade_rows`,
+      eth_trade_rows = EXCLUDED.eth_trade_rows,
+      verify_snapshots_checked = EXCLUDED.verify_snapshots_checked,
+      verify_overlap_mismatches = EXCLUDED.verify_overlap_mismatches`,
     [
       telemetry.db_size_pretty,
       telemetry.db_bytes,
@@ -455,6 +467,8 @@ async function syncAll(sql, assets) {
       telemetry.eth_depth_rows,
       telemetry.btc_trade_rows,
       telemetry.eth_trade_rows,
+      telemetry.verify_snapshots_checked,
+      overlapMismatches,
     ]
   );
 

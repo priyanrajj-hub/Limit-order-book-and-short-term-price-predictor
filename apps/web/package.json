@@ -13,7 +13,8 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/**/*.test.ts",
-    "sync:cloud": "node scripts/sync-neon-and-blob.mjs"
+    "sync:cloud": "node scripts/sync-neon-and-blob.mjs",
+    "verify:live": "node scripts/verify-live.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "4.0.201",

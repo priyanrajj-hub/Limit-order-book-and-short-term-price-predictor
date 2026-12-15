@@ -31,18 +31,18 @@ test('selectToolsForPrompt routes comparison, ingestion, and unbuilt phase quest
   assert.equal(mlPlan.asksUnbuiltPhases, true);
 });
 
-test('emitFallbackToWriter streams real tool chunks and zero-hallucination telemetry text', async () => {
+test('emitFallbackToWriter streams real tool chunks and formats ingestion + benchmark telemetry', async () => {
   const chunks: GroundedStreamChunk[] = [];
   await emitFallbackToWriter({
     writer: {
       write: (chunk) => chunks.push(chunk),
     },
-    prompt: 'Compare BTCUSDT and ETHUSDT depth and give 5s ONNX prediction',
+    prompt: 'Compare BTCUSDT and ETHUSDT depth, Phase 2 compression, EXPLAIN ANALYZE speedups, and give 5s ONNX prediction',
     gatewayError: 'customer_verification_required',
     executors: {
       getLiveBookMetrics: async (symbol) => ({
         symbol,
-        fetchedAt: '2026-12-14T16:00:00.000Z',
+        fetchedAt: '2026-12-15T01:00:00.000Z',
         lastUpdateId: symbol === 'BTCUSDT' ? 1001 : 2002,
         ticker24h: {
           lastPrice: symbol === 'BTCUSDT' ? 70000 : 2100,
@@ -67,27 +67,65 @@ test('emitFallbackToWriter streams real tool chunks and zero-hallucination telem
         topBids: [{ price: 70000, qty: 2, cumulativeQty: 5 }],
         topAsks: [{ price: 70000.01, qty: 1, cumulativeQty: 4 }],
       }),
-      getPhase2IngestionStats: async () => ({ health: null, files: [], gapCounts: [] }),
-      getDatabaseBenchmarks: async () => ({ benchmarks: [] }),
+      getPhase2IngestionStats: async () => ({
+        health: {
+          captured_at: '2026-12-15T01:00:00.000Z',
+          db_size_pretty: '1354 MB',
+          agg_trades_before_bytes: '14940413952',
+          agg_trades_compressed_bytes: '836943872',
+          klines_1m_before_bytes: '16834560',
+          klines_1m_compressed_bytes: '5152768',
+          btc_depth_rows: '234000',
+          eth_depth_rows: '231000',
+          verify_snapshots_checked: 38,
+          verify_overlap_mismatches: 0,
+        },
+        files: [
+          {
+            file_name: 'BTCUSDT-aggTrades-2026-11.zip',
+            dataset_type: 'aggTrades',
+            csv_row_count: '33784026',
+            inserted_row_count: '33784026',
+            checksum_verified: true,
+          },
+        ],
+        gapCounts: [{ reason: 'ws_disconnect', count: 10 }],
+      }),
+      getDatabaseBenchmarks: async () => ({
+        benchmarks: [
+          {
+            benchmark_id: 1,
+            query_name: 'Trade-ID Point Lookup',
+            index_name: 'idx_agg_trades_symbol_agg_id',
+            before_ms: 96662.072,
+            after_ms: 39.586,
+            before_buffers: '304923',
+            after_buffers: '99',
+            speedup_x: 2441.8,
+          },
+        ],
+      }),
     },
   });
 
   assert.equal(chunks[0]?.type, 'start');
-  assert.equal(chunks.filter((c) => c.type === 'tool-input-available').length, 2);
-  assert.equal(chunks.filter((c) => c.type === 'tool-output-available').length, 2);
+  assert.equal(chunks.filter((c) => c.type === 'tool-input-available').length, 4);
+  assert.equal(chunks.filter((c) => c.type === 'tool-output-available').length, 4);
   const deltaChunk = chunks.find((c) => c.type === 'text-delta');
   assert.ok(deltaChunk && deltaChunk.type === 'text-delta');
   assert.match(deltaChunk.delta, /customer_verification_required/);
   assert.match(deltaChunk.delta, /Phases 3-5 .* not implemented yet/);
-  assert.match(deltaChunk.delta, /BTCUSDT/);
-  assert.match(deltaChunk.delta, /ETHUSDT/);
+  assert.match(deltaChunk.delta, /1354 MB/);
+  assert.match(deltaChunk.delta, /38 snapshots, 0 level mismatches/);
+  assert.match(deltaChunk.delta, /2441\.8x speedup/);
 
   const report = buildGroundedFallbackReport({
     gatewayError: '403',
-    plan: { symbols: [], includeIngestion: false, includeBenchmarks: false, asksUnbuiltPhases: true },
+    plan: { symbols: [], includeIngestion: true, includeBenchmarks: true, asksUnbuiltPhases: true },
     books: [],
-    ingestion: null,
-    benchmarks: null,
+    ingestion: { error: 'DATABASE_URL not configured' },
+    benchmarks: { error: 'DATABASE_URL not configured' },
   });
   assert.match(report, /Phases 3-5/);
+  assert.match(report, /Phase 2 database stats unavailable/);
 });

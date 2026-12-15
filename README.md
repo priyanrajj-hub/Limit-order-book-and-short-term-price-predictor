@@ -33,10 +33,10 @@ All metrics below are directly measured on recorded local TimescaleDB (`Intel(R)
 
 - **Historical Load (`2026-11`, SHA-256 verified):** `BTCUSDT-aggTrades-2026-11.zip` (`33,784,026` rows), `ETHUSDT-aggTrades-2026-11.zip` (`22,676,793` rows), `BTCUSDT-1m-2026-11.zip` (`43,200` rows), `ETHUSDT-1m-2026-11.zip` (`43,200` rows).
 - **Hypertable Compression:**
-  - `agg_trades`: `13.91 GiB` (`14,940,413,952 B`) -> `798.2 MiB` (`836,943,872 B`, **`17.85x`** compression)
-  - `klines_1m`: `16.1 MiB` (`16,834,560 B`) -> `4.9 MiB` (`5,152,768 B`, **`3.27x`** compression)
-  - Total local TimescaleDB snapshot footprint: **`1,269 MB`**
-- **Live Order Book Synchronisation:** `28` `periodic_verify` level-by-level REST snapshot checks completed with **`0` overlap mismatches** (`41` logged WebSocket/flush gap events tracked in `data_gaps`).
+  - `agg_trades`: `14,950,277,120 B` -> `837,607,424 B` (**`17.85x`** compression across Nov 2026 historical + live WebSocket trades)
+  - `klines_1m`: `16,834,560 B` -> `5,152,768 B` (**`3.27x`** compression)
+  - Local TimescaleDB footprint synced to Neon: **`1,378 MB`** (`244,484` BTC + `242,045` ETH live WebSocket depth updates)
+- **Live Order Book Synchronisation:** `38` `periodic_verify` level-by-level REST snapshot replays verified via `lob-ingest verify-snapshots` with **`0` overlap mismatches** (`40` periodic captures synced, `43` logged `data_gaps` events).
 - **PostgreSQL `EXPLAIN (ANALYZE, BUFFERS)` Indexing Benchmarks (56.46M+ `agg_trades` rows):**
   - Trade-ID point lookup (`idx_agg_trades_symbol_agg_id`): `96,662.1 ms` -> `39.59 ms` (**`2,441.8x`** speedup, shared buffers `304,923` -> `99`)
   - 7-day whale scan (`qty >= 10.0 BTC`, partial covering `idx_agg_trades_whale_qty`): `22,902.0 ms` -> `6.60 ms` (**`3,467.9x`** speedup, shared buffers `533,996` -> `11`)
@@ -62,8 +62,8 @@ Built with **Next.js 16.5.1 (App Router)**, **React 19.3.1**, **TypeScript 6.0.3
 ```text
 LOBLab/
 ├── apps/
-│   └── web/                  # Next.js 16.5 App Router + API routes + Neon/Blob sync scripts
-│       ├── scripts/          # Cloud sync script (sync-neon-and-blob.mjs)
+│   └── web/                  # Next.js 16.5 App Router + API routes + Neon/Blob sync & live verification
+│       ├── scripts/          # sync-neon-and-blob.mjs, verify-live.mjs
 │       └── src/
 │           ├── app/          # Pages (/, /replay, /trade, /health) & Route Handlers (/api/*)
 │           ├── components/   # LobShell, DepthChart, CandleReplayChart, CopilotDrawer
@@ -104,12 +104,13 @@ LOBLab/
    Set-Location apps\web
    npm install
    ```
-2. Run unit tests, typecheck, ESLint, and production build:
+2. Run unit tests, typecheck, ESLint, production build, and live deployed API verification:
    ```powershell
    npm test
    npm run typecheck
    npm run lint
    npm run build
+   npm run verify:live
    ```
 
 ---

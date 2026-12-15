@@ -193,8 +193,8 @@ export function simulateOrderAgainstBook(params: {
 
     const take = remaining < lvlQty ? remaining : lvlQty;
     const fillNotional1e16 = lvlPrice * take;
-    // fee in 1e-8 quote units = (lvlPrice * take * feeBps) / (1e8 * 10_000)
-    const feeQuote = (fillNotional1e16 * feeNumerator) / 1_000_000_000_000n;
+    // feeQuote is scaled by 1e8: fillNotional1e16 (1e16) * feeNumerator (bps * 100 = ratio * 1e6) / 1e14 = quote * 1e8
+    const feeQuote = (fillNotional1e16 * feeNumerator) / 100_000_000_000_000n;
 
     fills.push({
       fillPriceScaled: lvlPrice.toString(),
