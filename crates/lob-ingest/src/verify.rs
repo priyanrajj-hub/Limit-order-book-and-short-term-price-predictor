@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use lob_engine::{BTreeBook, CFfiLadderBook, LazyHeapBook, PriceLevelBook, Side};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 
@@ -45,6 +46,8 @@ pub struct SnapshotDiffReport {
     pub ask_overlap_mismatches: usize,
     pub ask_outer_tail_only_in_rest: usize,
     pub total_overlap_mismatches: usize,
+    pub cross_engine_mismatches: usize,
+    pub engine_backends_verified: Vec<&'static str>,
     pub sample_mismatches: Vec<String>,
 }
 
@@ -241,20 +244,39 @@ pub async fn verify_periodic_snapshots(pool: &PgPool) -> anyhow::Result<Vec<Snap
             .fetch_all(pool)
             .await?;
 
-            let mut bids: BTreeMap<i64, i64> = BTreeMap::new();
-            for (&p, &q) in base.bid_prices_scaled.iter().zip(&base.bid_qtys_scaled) {
-                if q > 0 {
-                    bids.insert(p, q);
-                }
-            }
-            let mut asks: BTreeMap<i64, i64> = BTreeMap::new();
-            for (&p, &q) in base.ask_prices_scaled.iter().zip(&base.ask_qtys_scaled) {
-                if q > 0 {
-                    asks.insert(p, q);
-                }
-            }
-            let base_min_bid = bids.keys().next().copied();
-            let base_max_ask = asks.keys().next_back().copied();
+            let mut btree_book = BTreeBook::new();
+            let mut heap_book = LazyHeapBook::new();
+            let mut cffi_book = CFfiLadderBook::new();
+
+            btree_book.apply_snapshot(
+                &base.bid_prices_scaled,
+                &base.bid_qtys_scaled,
+                &base.ask_prices_scaled,
+                &base.ask_qtys_scaled,
+            )?;
+            heap_book.apply_snapshot(
+                &base.bid_prices_scaled,
+                &base.bid_qtys_scaled,
+                &base.ask_prices_scaled,
+                &base.ask_qtys_scaled,
+            )?;
+            cffi_book.apply_snapshot(
+                &base.bid_prices_scaled,
+                &base.bid_qtys_scaled,
+                &base.ask_prices_scaled,
+                &base.ask_qtys_scaled,
+            )?;
+
+            let base_min_bid = btree_book
+                .side_as_btreemap(Side::Bid)
+                .keys()
+                .next()
+                .copied();
+            let base_max_ask = btree_book
+                .side_as_btreemap(Side::Ask)
+                .keys()
+                .next_back()
+                .copied();
 
             let mut local_id = base.last_update_id;
             let mut gaps = 0usize;
@@ -267,22 +289,40 @@ pub async fn verify_periodic_snapshots(pool: &PgPool) -> anyhow::Result<Vec<Snap
                 if ev.first_update_id > local_id + 1 {
                     gaps += 1;
                 }
-                for (&p, &q) in ev.bid_prices_scaled.iter().zip(&ev.bid_qtys_scaled) {
-                    if q == 0 {
-                        bids.remove(&p);
-                    } else {
-                        bids.insert(p, q);
-                    }
-                }
-                for (&p, &q) in ev.ask_prices_scaled.iter().zip(&ev.ask_qtys_scaled) {
-                    if q == 0 {
-                        asks.remove(&p);
-                    } else {
-                        asks.insert(p, q);
-                    }
-                }
+                btree_book.apply_batch(
+                    &ev.bid_prices_scaled,
+                    &ev.bid_qtys_scaled,
+                    &ev.ask_prices_scaled,
+                    &ev.ask_qtys_scaled,
+                )?;
+                heap_book.apply_batch(
+                    &ev.bid_prices_scaled,
+                    &ev.bid_qtys_scaled,
+                    &ev.ask_prices_scaled,
+                    &ev.ask_qtys_scaled,
+                )?;
+                cffi_book.apply_batch(
+                    &ev.bid_prices_scaled,
+                    &ev.bid_qtys_scaled,
+                    &ev.ask_prices_scaled,
+                    &ev.ask_qtys_scaled,
+                )?;
                 local_id = ev.final_update_id;
                 applied += 1;
+            }
+
+            let bids = btree_book.side_as_btreemap(Side::Bid);
+            let asks = btree_book.side_as_btreemap(Side::Ask);
+            let mut cross_engine_mismatches = 0usize;
+            if heap_book.side_as_btreemap(Side::Bid) != bids
+                || heap_book.side_as_btreemap(Side::Ask) != asks
+            {
+                cross_engine_mismatches += 1;
+            }
+            if cffi_book.side_as_btreemap(Side::Bid) != bids
+                || cffi_book.side_as_btreemap(Side::Ask) != asks
+            {
+                cross_engine_mismatches += 1;
             }
 
             let (
@@ -311,6 +351,8 @@ pub async fn verify_periodic_snapshots(pool: &PgPool) -> anyhow::Result<Vec<Snap
                 ask_overlap_mismatches: ask_overlap_mm,
                 ask_outer_tail_only_in_rest: ask_outer,
                 total_overlap_mismatches: bid_overlap_mm + ask_overlap_mm,
+                cross_engine_mismatches,
+                engine_backends_verified: vec!["BTreeMap", "LazyHeap", "C17ArrayLadder"],
                 sample_mismatches,
             });
         }

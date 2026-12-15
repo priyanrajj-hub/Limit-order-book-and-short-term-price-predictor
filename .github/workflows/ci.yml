@@ -34,6 +34,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates -> target
+      - name: Run C17 ASan and UBSan tests
+        run: |
+          gcc -std=c17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic \
+            crates/lob-engine/c/lob_ladder.c crates/lob-engine/c/test_lob_ladder.c -o /tmp/lob_ladder_san
+          /tmp/lob_ladder_san
+          rm -f /tmp/lob_ladder_san
       - name: Check formatting
         run: cargo fmt --manifest-path crates/Cargo.toml --all -- --check
       - name: Clippy lints

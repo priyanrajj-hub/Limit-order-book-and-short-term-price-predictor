@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "lob-db",
+    "lob-engine",
     "lob-ingest",
 ]
 
@@ -14,6 +15,7 @@ rust-version = "1.94"
 [workspace.dependencies]
 anyhow = "1.0.105"
 bytes = "1.12.2"
+cc = "=1.14.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 csv = "1.4.0"
